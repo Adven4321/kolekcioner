@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 <title>Коллекционер — вокруг света</title>
 <style>
   html,body{margin:0;padding:0;height:100%;}
@@ -290,7 +293,160 @@
 <div id="nav"></div>
 <script>
 'use strict';
-var SERVER_URL=''; // адрес сервера, например 'https://ваш-домен/api' — заполните при подключении
+var SERVER_URL='firebase'; // сервер обмена и рынка — Firebase проекта kolekcioner-game
+// === МОСТ К FIREBASE ===
+var FBCFG={apiKey:"AIzaSyAh1EHN-GJuaYVb0TlVocHrg5NldROjSO4",authDomain:"kolekcioner-game.firebaseapp.com",databaseURL:"https://kolekcioner-game-default-rtdb.europe-west1.firebasedatabase.app",projectId:"kolekcioner-game",storageBucket:"kolekcioner-game.firebasestorage.app",messagingSenderId:"520345391871",appId:"1:520345391871:web:6c59605992979b993b32ca"};
+var FBDB=null,FBUID='',FB_READY=Promise.resolve(),SRVID='';
+try{
+ if(window.firebase&&window.firebase.database){
+  firebase.initializeApp(FBCFG);
+  FBDB=firebase.database();
+  FB_READY=firebase.auth().signInAnonymously().then(function(a){FBUID=(a&&a.user)?a.user.uid:'';return true;}).catch(function(){return true;});
+ }
+}catch(e){}
+function srvId(){return MYID?('tg'+MYID):(FBUID?('u'+FBUID):'');}
+function SRVOK(){return !!FBDB;}
+function fFetch(path,opts){
+ opts=opts||{};
+ return FB_READY.then(function(){
+  if(!FBDB)throw new Error('сервер не подключён');
+  if(!SRVID)SRVID=srvId();
+  if(!SRVID)throw new Error('игрок не определён');
+  var isPost=opts.method==='POST';
+  if(path==='/state'&&isPost){
+   var b=null;try{b=JSON.parse(opts.body||'{}');}catch(e){}
+   var prof=(b&&b.prof)||{};
+   FBDB.ref('states/'+SRVID).set(b?b.state:'');
+   FBDB.ref('players/'+SRVID).set({id:MYID||0,n:MYNAME,d:prof.d||0,i:prof.i||0,t:Date.now()});
+   return {ok:true,json:function(){return Promise.resolve({ok:true});}};
+  }
+  if(path==='/state'){
+   return FBDB.ref('states/'+SRVID).get().then(function(s){
+    return {ok:true,json:function(){return Promise.resolve({state:s.exists()?s.val():null});}};
+   });
+  }
+  if(path==='/leaderboard'){
+   return FBDB.ref('players').get().then(function(s){
+    var out=[];s.forEach(function(c){var v=c.val()||{};out.push({id:v.id||0,n:v.n||'Игрок',d:v.d||0,i:v.i||0});});
+    out.sort(function(x,y){return (y.d||0)-(x.d||0);});
+    return {ok:true,json:function(){return Promise.resolve({players:out});}};
+   });
+  }
+  if(path==='/bests'&&isPost){
+   var b2=null;try{b2=JSON.parse(opts.body||'{}');}catch(e){}
+   var kk='b_'+String((b2&&b2.key)||'x');
+   return FBDB.ref('bests/'+kk).transaction(function(cur){
+    if(cur&&cur.v>=((b2&&b2.v)||0))return undefined;
+    return {v:(b2&&b2.v)||0,n:MYNAME};
+   }).then(function(){
+    return FBDB.ref('bests').get().then(function(s){
+     return {ok:true,json:function(){return Promise.resolve({bests:s.val()||{}});}};
+    });
+   });
+  }
+  if(path==='/bests'){
+   return FBDB.ref('bests').get().then(function(s){
+    return {ok:true,json:function(){return Promise.resolve({bests:s.val()||{}});}};
+   });
+  }
+  if(path==='/exch'&&isPost){
+   var b3=null;try{b3=JSON.parse(opts.body||'{}');}catch(e){}
+   var ref=FBDB.ref('offers').push();
+   var oid=ref.key;
+   return ref.set({uid:SRVID,tgid:MYID||0,name:MYNAME,give:b3.give,want:b3.want,t:Date.now()}).then(function(){
+    return {ok:true,json:function(){return Promise.resolve({ok:true,id:oid});}};
+   });
+  }
+  if(path==='/exch'){
+   return FBDB.ref('offers').get().then(function(s){
+    var out=[];s.forEach(function(c){var v=c.val();if(v&&v.give)out.push({id:c.key,uid:v.uid,name:v.name,give:v.give,want:v.want,t:v.t||0});});
+    out.sort(function(x,y){return (x.t||0)-(y.t||0);});
+    return {ok:true,json:function(){return Promise.resolve({offers:out});}};
+   });
+  }
+  if(path==='/exch/accept'){
+   var b4=null;try{b4=JSON.parse(opts.body||'{}');}catch(e){}
+   var seen=null;
+   return FBDB.ref('offers/'+((b4&&b4.id)||'x')).transaction(function(cur){
+    if(cur)seen=cur;
+    if(!cur||cur.uid===SRVID)return undefined;
+    return null;
+   }).then(function(res){
+    if(res&&res.committed&&seen){
+     FBDB.ref('inbox/'+seen.uid).push({type:'got',part:seen.want,from:MYNAME,t:Date.now()});
+     return {ok:true,json:function(){return Promise.resolve({ok:true});}};
+    }
+    return {ok:true,json:function(){return Promise.resolve({ok:false,err:'Предложение уже закрыто'});}};
+   });
+  }
+  if(path==='/exch/cancel'){
+   var b5=null;try{b5=JSON.parse(opts.body||'{}');}catch(e){}
+   var seen2=null;
+   return FBDB.ref('offers/'+((b5&&b5.id)||'x')).transaction(function(cur){
+    if(cur)seen2=cur;
+    if(!cur||cur.uid!==SRVID)return undefined;
+    return null;
+   }).then(function(res){
+    var ok=!!(res&&res.committed&&seen2);
+    return {ok:true,json:function(){return Promise.resolve({ok:ok});}};
+   });
+  }
+  if(path==='/market'){
+   return FBDB.ref('lots').get().then(function(s){
+    var out=[];s.forEach(function(c){var v=c.val();if(v&&!v.sold&&v.uid!==SRVID)out.push({id:c.key,uid:v.uid,name:v.name,it:!!v.it,c:v.c,i:v.i,p:v.p,pr:v.pr,t:v.t||0});});
+    out.sort(function(x,y){return (x.t||0)-(y.t||0);});
+    return {ok:true,json:function(){return Promise.resolve({lots:out});}};
+   });
+  }
+  if(path==='/market/buy'){
+   var b6=null;try{b6=JSON.parse(opts.body||'{}');}catch(e){}
+   var seen3=null;
+   return FBDB.ref('lots/'+((b6&&b6.id)||'x')).transaction(function(cur){
+    if(cur)seen3=cur;
+    if(!cur||cur.sold)return undefined;
+    return null;
+   }).then(function(res){
+    if(res&&res.committed&&seen3){
+     FBDB.ref('inbox/'+seen3.uid).push({type:'coins',n:seen3.pr||0,from:MYNAME,lot:(b6&&b6.id)||'',t:Date.now()});
+     return {ok:true,json:function(){return Promise.resolve({ok:true});}};
+    }
+    return {ok:true,json:function(){return Promise.resolve({ok:false,err:'Лот уже продан или снят'});}};
+   });
+  }
+  return {ok:false,json:function(){return Promise.resolve({ok:false,err:'нет такой команды'});}};
+ });
+}
+function postLotSrv(lot){
+ if(!FBDB||!lot)return;
+ FB_READY.then(function(){ if(!FBDB)return; if(!SRVID)SRVID=srvId(); if(!SRVID)return;
+  var ref=FBDB.ref('lots').push();
+  lot.sid=ref.key;
+  return ref.set({uid:SRVID,tgid:MYID||0,name:MYNAME,it:!!lot.it,c:lot.c,i:lot.i,p:lot.p,pr:lot.pr,t:Date.now()});
+ }).then(function(){try{save();}catch(e){}}).catch(function(){});
+}
+function delLotSrv(sid){
+ if(!FBDB||!sid)return;
+ FB_READY.then(function(){ if(FBDB)FBDB.ref('lots/'+sid).set(null); }).catch(function(){});
+}
+function checkInbox(){
+ if(!FBDB||!SRVID)return;
+ FBDB.ref('inbox/'+SRVID).get().then(function(s){
+  if(!s.exists())return;
+  var changed=false;
+  s.forEach(function(c){
+   var m=c.val()||{};changed=true;
+   if(m.type==='got'&&m.part){addCert(m.part[0],m.part[1],m.part[2]);G.exmsg='🤝 Обмен состоялся: игрок '+(m.from||'Игрок')+' отдал вам «'+partName(m.part)+'»';}
+   else if(m.type==='coins'){
+    G.coins=(G.coins||0)+(m.n||0);
+    if(G.lots)for(var i=G.lots.length-1;i>=0;i--)if(G.lots[i].sid===m.lot)G.lots.splice(i,1);
+    G.mkmsg='🪙 Игрок '+(m.from||'Игрок')+' купил ваш лот за '+(m.n||0)+' 🪙';
+   }
+   c.ref.set(null);
+  });
+  if(changed){save();render();}
+ }).catch(function(){});
+}
+setInterval(function(){try{if(SRVOK())checkInbox();}catch(e){}},10000);
 var TG=window.Telegram&&window.Telegram.WebApp?window.Telegram.WebApp:null;
 var MYNAME='Вы',MYID=0;
 var LBR=[]; // рейтинг реальных игроков с сервера
@@ -299,7 +455,7 @@ function tgInit(){
   if(TG){TG.ready();TG.expand();}
   safeBottom();
   var u=TG&&TG.initDataUnsafe?TG.initDataUnsafe.user:null;
-  if(u){MYID=u.id;MYNAME=u.first_name||u.username||'Игрок';}
+  if(u){MYID=u.id;MYNAME=u.first_name||u.username||'Игрок';}else{MYNAME='Гость-'+(100+Math.floor(Math.random()*900));}
  }catch(e){}
 }
 
@@ -316,24 +472,24 @@ setInterval(safeBottom,2000);
 if(TG){ try{TG.onEvent('viewportChanged',safeBottom);}catch(e){} }
 var SYNC_T=0;
 function syncPush(){
- if(!SERVER_URL||!MYID)return;
+ if(!SRVOK())return;
  var now=Date.now();if(now-SYNC_T<3000)return;SYNC_T=now;
  try{
   G.antsl=ANTSLOTS.map(function(k,s){return k?{k:k,t:ANTSLOT_T[s]||Date.now()}:null;});
   var data=JSON.stringify(G);
-  fetch(SERVER_URL+'/state',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/state',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',state:data,prof:(function(){var u=foundParts();return {d:u.f,i:u.it};})()})}).catch(function(){});
  }catch(e){}
 }
 function syncPull(cb){
- if(!SERVER_URL||!MYID){cb();return;}
+ if(!SRVOK()){cb();return;}
  try{
-  fetch(SERVER_URL+'/state?init='+encodeURIComponent(TG?TG.initData:''))
+  fFetch('/state?init='+encodeURIComponent(TG?TG.initData:''))
    .then(function(r){return r.ok?r.json():null;})
    .then(function(j){
     if(j&&j.state){
      var s=null;try{s=JSON.parse(j.state);}catch(e){s=null;}
-     if(s){G=s;save();}
+     if(s){G=s;save();try{checkInbox();}catch(e){}}
     }
     cb();
    }).catch(function(){cb();});
@@ -341,26 +497,26 @@ function syncPull(cb){
 }
 var LB_T=0;
 function loadBoard(){
- if(!SERVER_URL)return;
+ if(!SRVOK())return;
  var now=Date.now();if(now-LB_T<20000)return;LB_T=now;
  try{
-  fetch(SERVER_URL+'/leaderboard').then(function(r){return r.ok?r.json():null;})
+  fFetch('/leaderboard').then(function(r){return r.ok?r.json():null;})
    .then(function(j){if(j&&j.players){LBR=j.players;render();}}).catch(function(){});
  }catch(e){}
 }
 function loadBests(){
- if(!SERVER_URL)return;
+ if(!SRVOK())return;
  try{
-  fetch(SERVER_URL+'/bests').then(function(r){return r.ok?r.json():null;})
+  fFetch('/bests').then(function(r){return r.ok?r.json():null;})
    .then(function(j){if(j&&j.bests){G.lbBests=j.bests;render();}}).catch(function(){});
  }catch(e){}
 }
 function postBest(key,val){
- if(!SERVER_URL||!MYID||!val)return;
+ if(!SRVOK()||!val)return;
  if(!G.sentBests)G.sentBests={};
  if((G.sentBests[key]||0)>=val)return;G.sentBests[key]=val;
  try{
-  fetch(SERVER_URL+'/bests',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/bests',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',key:key,v:val})})
    .then(function(r){return r.ok?r.json():null;})
    .then(function(j){if(j&&j.bests){G.lbBests=j.bests;}}).catch(function(){});
@@ -2543,7 +2699,7 @@ function sellPart(c,i,p){
  if(!pr||pr<150){G.itemmsg='Цена должна быть не ниже 150 🪙!';save();render();return;}
  delete G.cparts[c+':'+i+':'+p];
  if(!G.lots)G.lots=[];
- G.lots.push({c:c,i:i,p:p,pr:pr});
+ G.lots.push({c:c,i:i,p:p,pr:pr});postLotSrv(G.lots[G.lots.length-1]);
  MG.partPick=null;
  G.itemmsg='💱 Деталь выставлена на продажу за '+pr+' 🪙 — её увидят другие игроки. Снять лот можно на рынке в любой момент.';
  save();render();
@@ -2557,7 +2713,7 @@ function sellItem(c,i){
  delete G.collected[c+':'+i];
  for(var p=0;p<5;p++)delete G.cparts[c+':'+i+':'+p];
  if(!G.lots)G.lots=[];
- G.lots.push({it:true,c:c,i:i,pr:pr});
+ G.lots.push({it:true,c:c,i:i,pr:pr});postLotSrv(G.lots[G.lots.length-1]);
  G.itemmsg='💱 Сокровище выставлено на продажу за '+pr+' 🪙 — его увидят другие игроки. Снять лот можно на рынке в любой момент.';
  save();render();
 }
@@ -2566,6 +2722,7 @@ function cancelLot(i){
  var nm;
  if(l.it){G.collected[l.c+':'+l.i]=true;nm='сокровище «'+COLLECTIONS[l.c].items[l.i].n+'»';}
  else{G.cparts[l.c+':'+l.i+':'+l.p]=(G.cparts[l.c+':'+l.i+':'+l.p]||0)+1;nm=partName([l.c,l.i,l.p]);}
+ if(l.sid)delLotSrv(l.sid);
  G.lots.splice(i,1);
  G.mkmsg='↩️ Лот снят: '+nm+' вернулся к вам';
  save();render();
@@ -2603,11 +2760,11 @@ function viewMarketSell(){
  return h;
 }
 function loadExch(){
- if(!SERVER_URL)return;
+ if(!SRVOK())return;
  var now=Date.now();
  if(G.exAt&&now-G.exAt<5000)return;G.exAt=now;
  try{
-  fetch(SERVER_URL+'/exch').then(function(r){return r.ok?r.json():null;})
+  fFetch('/exch').then(function(r){return r.ok?r.json():null;})
    .then(function(j){if(j&&j.offers){G.exOffers=j.offers;G.exAt=0;render();}}).catch(function(){});
  }catch(e){}
 }
@@ -2615,7 +2772,7 @@ function viewMarketExch(){
  loadExch();
  var h='<div class="panel"><b>🤝 Обмен с игроками</b><div class="small">Выставьте свою подлинную деталь и укажите, какую хотите получить. Живой игрок примет предложение — детали поменяются. Обмен стоит 100 🪙, монеты сгорают в печи.</div>'+
   '<div class="msg">'+(G.exmsg||'')+'</div></div>';
- if(!SERVER_URL)return h+'<div class="small" style="text-align:center">Обмен между игроками заработает после подключения сервера: впишите адрес в переменную SERVER_URL в начале скрипта.</div>';
+ if(!SRVOK())return h+'<div class="small" style="text-align:center">Сервер ещё подключается — подождите пару секунд или обновите игру.</div>';
  var own=ownPartsList(),all=allPartsList();
  if(!own.length)return h+'<div class="small" style="text-align:center">У вас пока нет подлинных деталей для обмена — проверьте находки у антиквара.</div>';
  var sel1='',sel2='',o,a;
@@ -2629,7 +2786,7 @@ function viewMarketExch(){
   h+='<div class="panel"><b>Предложения игроков</b>';
   for(var q=0;q<G.exOffers.length;q++){
    var f=G.exOffers[q];
-   var mine=f.uid&&MYID&&f.uid===MYID;
+   var mine=f.uid&&SRVID&&f.uid===SRVID;
    h+='<div class="small" style="border-bottom:1px solid #4a3a20;padding:7px 0">'+esc(f.name||'Игрок')+' отдаёт <b>'+partName(f.give)+'</b> · хочет <b>'+partName(f.want)+'</b> '+(mine?'<button class="btn gray" style="padding:3px 10px;font-size:12px;margin:0 0 0 8px" onclick="cancelExch('+q+')">Снять</button>':'<button class="btn" style="padding:4px 12px;font-size:13px;margin:0 0 0 8px" onclick="acceptExch('+q+')">Обменять</button>')+'</div>';
   }
   h+='</div>';
@@ -2643,7 +2800,7 @@ function postExch(){
  if(!give||!want)return;
  if(G.coins<100){G.exmsg='Для выставления предложения нужно 100 🪙!';save();render();return;}
  try{
-  fetch(SERVER_URL+'/exch',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/exch',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',give:give,want:want})})
   .then(function(r){return r.ok?r.json():null;})
   .then(function(j){
@@ -2662,7 +2819,7 @@ function acceptExch(q){
  var f=G.exOffers&&G.exOffers[q];if(!f)return;
  if(pcnt(f.want[0],f.want[1],f.want[2])<=0){G.exmsg='У вас нет нужной детали — проверьте её у антиквара или обменяйтесь другой';save();render();return;}
  try{
-  fetch(SERVER_URL+'/exch/accept',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/exch/accept',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',id:f.id})})
   .then(function(r){return r.ok?r.json():null;})
   .then(function(j){
@@ -2679,7 +2836,7 @@ function acceptExch(q){
 function cancelExch(q){
  var f=G.exOffers&&G.exOffers[q];if(!f)return;
  try{
-  fetch(SERVER_URL+'/exch/cancel',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/exch/cancel',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',id:f.id})})
   .then(function(r){return r.ok?r.json():null;})
   .then(function(j){
@@ -2690,11 +2847,11 @@ function cancelExch(q){
  }catch(e){}
 }
 function loadMarket(){
- if(!SERVER_URL)return;
+ if(!SRVOK())return;
  var now=Date.now();
  if(G.mAt&&now-G.mAt<5000)return;G.mAt=now;
  try{
-  fetch(SERVER_URL+'/market').then(function(r){return r.ok?r.json():null;})
+  fFetch('/market').then(function(r){return r.ok?r.json():null;})
    .then(function(j){if(j&&j.lots){G.mLots=j.lots;G.mAt=0;render();}}).catch(function(){});
  }catch(e){}
 }
@@ -2702,7 +2859,7 @@ function buyLot(idx){
  var l=G.mLots&&G.mLots[idx];if(!l)return;
  if(G.coins<l.pr){G.mkmsg='Не хватает монет: нужно '+l.pr+' 🪙, в сундуке '+G.coins+' 🪙';save();render();return;}
  try{
-  fetch(SERVER_URL+'/market/buy',{method:'POST',headers:{'Content-Type':'application/json'},
+  fFetch('/market/buy',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({init:TG?TG.initData:'',id:l.id})})
   .then(function(r){return r.ok?r.json():null;})
   .then(function(j){
@@ -2721,7 +2878,7 @@ function buyLot(idx){
 function viewMarketBuy(){
  loadMarket();
  var h='<div class="panel"><b>🛒 Лоты других игроков</b><div class="small">Здесь продают детали и сокровища только реальные игроки. Детали с рынка уже проверены антикваром — можно сразу ставить в коллекцию. Сокровища приходят собранными.</div><div class="msg">'+(G.mkmsg||'')+'</div></div>';
- if(!SERVER_URL)return h+'<div class="small" style="text-align:center">Рынок заработает после подключения сервера: впишите адрес в переменную SERVER_URL в начале скрипта — тогда здесь появятся лоты живых игроков.</div>';
+ if(!SRVOK())return h+'<div class="small" style="text-align:center">Сервер ещё подключается — подождите пару секунд или обновите игру.</div>';
  if(!G.mLots||!G.mLots.length)return h+'<div class="small" style="text-align:center">Пока никто ничего не выставил — загляните позже.</div>';
  h+='<div class="panel">';
  for(var i=0;i<G.mLots.length;i++){
